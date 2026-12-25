@@ -19,7 +19,7 @@ from rclpy.signals import SignalHandlerOptions
 # ---- Match these to your rover ----
 PORT = "/dev/ttyACM0"
 ADDRESS = 0x80
-LEFT_IS_M1 = True        # False if the left motor is wired to M2
+LEFT_IS_M1 = False        # False if the left motor is wired to M2
 INVERT_LEFT = True      # True if the left wheel spins backward
 INVERT_RIGHT = False     # True if the right wheel spins backward
 WHEEL_TRACK_M = 0.30     # left wheel to right wheel (measure this)
