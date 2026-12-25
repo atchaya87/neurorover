@@ -1,11 +1,13 @@
 """Drive two real motors through one RoboClaw.
 
-Listens:  /cmd_vel  (geometry_msgs/Twist)
+Listens:    /cmd_vel       (geometry_msgs/Twist)
+Publishes:  /rover/status  (std_msgs/String, JSON: volts, left_amps, right_amps)
 
 Usage:    python3 roboclaw_drive_node.py            MOVES REAL MOTORS
           python3 roboclaw_drive_node.py --dry-run  prints power, no hardware
 """
 
+import json
 import math
 import signal
 import sys
@@ -15,6 +17,7 @@ import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
+from std_msgs.msg import String
 
 # ---- Match these to your rover ----
 PORT = "/dev/ttyACM0"
@@ -33,6 +36,8 @@ CONTROLLER_TIMEOUT_S = 0.5  # RoboClaw stops itself if this program dies
 MAX_FAILURES = 3
 
 PERIOD_S = 0.05
+STATUS_EVERY = 10        # publish status every 10 updates, twice a second
+MAX_STATUS_FAILURES = 3  # after this many in total, stop asking and just drive
 
 
 def twist_to_power(linear, angular):
@@ -74,6 +79,19 @@ class RoboClawMotors:
         m1, m2 = (left, right) if LEFT_IS_M1 else (right, left)
         return self.controller.DutyM1M2(ADDRESS, m1, m2)
 
+    def read_volts(self):
+        ok, tenths = self.controller.ReadMainBatteryVoltage(ADDRESS)[:2]
+        if not ok:
+            raise RuntimeError("no battery reading")
+        return {"volts": tenths / 10}
+
+    def read_amps(self):
+        ok, m1, m2 = self.controller.ReadCurrents(ADDRESS)  # units of 10 mA
+        if not ok:
+            raise RuntimeError("no current reading")
+        left, right = (m1, m2) if LEFT_IS_M1 else (m2, m1)
+        return {"left_amps": abs(left) / 100, "right_amps": abs(right) / 100}
+
     def close(self):
         try:
             for _ in range(3):
@@ -95,6 +113,12 @@ class DryRunMotors:
             self.last = current
         return True
 
+    def read_volts(self):
+        return {}
+
+    def read_amps(self):
+        return {}
+
     def close(self):
         self.set_power(0.0, 0.0)
 
@@ -107,6 +131,10 @@ class RoboClawDriveNode(Node):
         self.power = (0.0, 0.0)
         self.last_command = float("-inf")
         self.failures = 0
+        self.ticks = 0
+        self.status = {}
+        self.status_failures = 0
+        self.status_publisher = self.create_publisher(String, "/rover/status", 1)
         self.create_subscription(Twist, "/cmd_vel", self.receive_command, 1)
         self.create_timer(PERIOD_S, self.update)
         self.get_logger().info(f"Ready, stopped. Power limit {MAX_POWER:.0%}")
@@ -121,11 +149,30 @@ class RoboClawDriveNode(Node):
         self.power = tuple(ramp(c, t) for c, t in zip(self.power, target))
         if self.motors.set_power(*self.power):
             self.failures = 0
+            self.update_status()
             return
         self.failures += 1
         self.get_logger().warning("RoboClaw did not acknowledge a command")
         if self.failures >= MAX_FAILURES:
             raise RuntimeError("lost contact with the RoboClaw")
+
+    def update_status(self):
+        """One small read at a time, so it never holds up the motors for long."""
+        if self.status_failures >= MAX_STATUS_FAILURES:
+            return
+        self.ticks = (self.ticks + 1) % STATUS_EVERY
+        try:
+            if self.ticks == 0:
+                self.status.update(self.motors.read_volts())
+            elif self.ticks == STATUS_EVERY // 2:
+                self.status.update(self.motors.read_amps())
+                self.status_publisher.publish(String(data=json.dumps(self.status)))
+            else:
+                return
+        except Exception as error:
+            self.status_failures += 1
+            self.status = {}  # don't show old readings
+            self.get_logger().warning(f"Could not read RoboClaw status: {error}")
 
 
 def interrupt(signum, frame):
