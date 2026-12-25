@@ -1,13 +1,19 @@
 """Drive the rover from a web page: mouse or touch joystick, or W/A/S/D.
 
-Publishes:  /cmd_vel  (geometry_msgs/Twist)
+Also shows the webcam, battery and motor current, and has a victory spin.
+
+Publishes:  /cmd_vel       (geometry_msgs/Twist)
+Listens:    /rover/status  (std_msgs/String, from roboclaw_drive_node)
+Camera:     ustreamer on this Pi, started by drive_launch.py
 
 Start it, then open the link it prints on any device on the same network.
-The rover moves only while the mouse button or a key is held down.
+The rover moves only while the mouse button or a key is held down. The one
+exception is the victory spin, which any click or key press cancels.
 
 Don't run keyboard_drive.py at the same time: both send to /cmd_vel.
 """
 
+import http.client
 import json
 import math
 import os
@@ -22,11 +28,13 @@ from urllib.parse import parse_qs, urlparse
 import rclpy
 from geometry_msgs.msg import Twist
 from rclpy.signals import SignalHandlerOptions
+from std_msgs.msg import String
 
 PORT = 8000
 MAX_LINEAR = 0.375   # m/s with the stick fully forward
 MAX_ANGULAR = 2.5    # rad/s with the stick fully sideways
 PERIOD_S = 0.05
+CAMERA = ("127.0.0.1", 8080)  # where ustreamer runs
 STALE_AFTER_S = 0.3  # stop if the page goes quiet (Wi-Fi drop, closed tab)
 
 # Only someone with the printed link can drive.
@@ -68,6 +76,24 @@ class Stick:
 stick = Stick()
 
 
+class Status:
+    """Latest battery and motor readings."""
+
+    def __init__(self):
+        self.values = {}
+        self.updated = float("-inf")
+
+    def receive(self, msg):
+        self.values = json.loads(msg.data)
+        self.updated = time.monotonic()
+
+    def current(self):
+        return self.values if time.monotonic() - self.updated < 3 else {}
+
+
+status = Status()
+
+
 def clean(value):
     value = float(value)
     if not math.isfinite(value):
@@ -82,7 +108,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body=b"", kind="text/plain"):
         self.send_response(status)
-        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -90,12 +116,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlparse(self.path)
-        if url.path != "/":
+        if url.path == "/camera":
+            self.send_photo()
+        elif url.path != "/":
             self.reply(404)
         elif parse_qs(url.query).get("k") != [KEY]:
             self.reply(403, b"Use the full link printed in the terminal.")
         else:
-            self.reply(200, PAGE.encode(), "text/html")
+            self.reply(200, PAGE.encode(), "text/html; charset=utf-8")
+
+    def send_photo(self):
+        """Pass on one camera frame. The page asks again when it has drawn it."""
+        if self.headers.get("X-Key") != KEY:
+            self.reply(403)
+            return
+        camera = http.client.HTTPConnection(*CAMERA, timeout=1)
+        try:
+            camera.request("GET", "/snapshot")
+            photo = camera.getresponse()
+            body = photo.read()
+            online = photo.status == 200 and photo.getheader("X-UStreamer-Online") != "false"
+        except (OSError, http.client.HTTPException):
+            online = False
+        finally:
+            camera.close()
+        if online:
+            self.reply(200, body, "image/jpeg")
+        else:
+            self.reply(503)
 
     def do_POST(self):
         try:
@@ -113,7 +161,8 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.reply(400)
             return
-        self.reply(204 if accepted else 409)
+        body = json.dumps(status.current()).encode()
+        self.reply(200 if accepted else 409, body, "application/json")
 
     def log_message(self, *args):
         pass  # one line per joystick update would flood the terminal
@@ -143,6 +192,7 @@ def main():
 
     node = rclpy.create_node("web_drive")
     publisher = node.create_publisher(Twist, "/cmd_vel", 1)
+    node.create_subscription(String, "/rover/status", status.receive, 1)
     try:
         server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
         server.daemon_threads = True
@@ -155,6 +205,7 @@ def main():
             command.linear.x = forward * MAX_LINEAR
             command.angular.z = turn * MAX_ANGULAR
             publisher.publish(command)
+            rclpy.spin_once(node, timeout_sec=0)
     except KeyboardInterrupt:
         pass
     finally:
@@ -184,7 +235,7 @@ PAGE = r"""<!DOCTYPE html>
   #status { color: #9db0ba; font-variant-numeric: tabular-nums; }
   #status.bad { color: #ff9b85; font-weight: 600; }
   #pad {
-    position: relative; width: min(74vw, 56vh); aspect-ratio: 1;
+    width: min(74vw, 56vh); aspect-ratio: 1;
     border-radius: 50%; background: #1a252c; border: 2px solid #34464f;
     touch-action: none; cursor: grab;
   }
@@ -198,6 +249,35 @@ PAGE = r"""<!DOCTYPE html>
     will-change: transform; pointer-events: none;
   }
   #pad.live #knob { background: #ffb52e; }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; display: none; }
+  header, footer { position: relative; z-index: 1; }
+  #pad { position: relative; z-index: 1; }
+  .camera #view { display: block; }
+  .lost #view { visibility: hidden; }
+  .camera header, .camera footer { pointer-events: none; }  /* don't cover the joystick */
+  .camera #spin { pointer-events: auto; }
+  .camera header, .camera footer { max-width: none; }
+  .camera #pad {
+    position: fixed; left: 50%; bottom: 24px; margin-left: calc(min(44vw, 38vh) / -2);
+    width: min(44vw, 38vh); background: #10171c99;
+  }
+  .camera dl { background: #10171ccc; padding: 8px 12px; border-radius: 8px; }
+  .camera h1, .camera #info, .camera #tools { background: #10171ccc; padding: 8px 12px; border-radius: 8px; }
+  #info { text-align: right; font-variant-numeric: tabular-nums; }
+  #health { color: #9db0ba; }
+  #health.bad { color: #ff9b85; font-weight: 600; }
+  #tools { display: grid; gap: 12px; justify-items: end; }
+  #spin {
+    font: inherit; font-weight: 600; color: inherit; cursor: pointer;
+    background: #1a252c; border: 1px solid #34464f; border-radius: 8px; padding: 9px 14px;
+  }
+  #spin:hover { border-color: #ffb52e; }
+  #spin:focus-visible { outline: 2px solid #ffb52e; outline-offset: 2px; }
+  #spin.on { background: #ffb52e; border-color: #ffb52e; color: #10171c; }
+  @media (max-width: 640px) {
+    .camera #pad { bottom: 200px; }
+    #health { font-size: 14px; }
+  }
   footer { width: 100%; max-width: 640px; display: flex; justify-content: space-between; align-items: center; }
   dl { display: grid; grid-template-columns: auto 5ch; gap: 2px 14px; margin: 0; font-size: 18px; }
   dt { color: #9db0ba; }
@@ -213,12 +293,16 @@ PAGE = r"""<!DOCTYPE html>
 </style>
 </head>
 <body>
-<header><h1>Neurover</h1><div id="status">Connecting</div></header>
+<img id="view" alt="Live view from the rover">
+<header><h1>Neurover</h1><div id="info"><div id="status">Connecting</div><div id="health"></div></div></header>
 <div id="pad"><div id="knob"></div></div>
 <footer>
   <dl><dt>Forward</dt><dd id="f">0%</dd><dt>Turn</dt><dd id="t">0%</dd></dl>
+  <div id="tools">
+  <button id="spin" type="button">Victory spin (V)</button>
   <div id="keys">
     <span data-key="w">W</span><span data-key="a">A</span><span data-key="s">S</span><span data-key="d">D</span>
+  </div>
   </div>
 </footer>
 <script>
@@ -227,6 +311,10 @@ const pad = $("pad"), knob = $("knob"), status = $("status");
 const key = new URLSearchParams(location.search).get("k");
 const id = Math.random().toString(36).slice(2);
 const DEADZONE = 0.08, SEND_MS = 40;
+const LOW_VOLTS = 11;                // time to recharge a 12 V NiMH pack
+const SPIN = [[350, -1], [350, 1], [2600, -1]];  // [milliseconds, turn]: wiggle, then spin
+let spinTimer = null, spinTurn = 0;
+let cameraOn = false;
 
 let pointer = null, stick = {x: 0, y: 0};
 const held = new Set();
@@ -245,9 +333,11 @@ function update() {
     x = held.has("d") - held.has("a");
     y = held.has("w") - held.has("s");
     if (y && x) x *= 0.5;            // W+A is a curve, not a spin
+    if (spinTimer !== null) { x = spinTurn; y = 0; }
   }
   const f = shape(y), t = -shape(x) || 0;
-  const live = pointer !== null || held.size > 0;
+  const live = pointer !== null || held.size > 0 || spinTimer !== null;
+  $("spin").classList.toggle("on", spinTimer !== null);
   pad.classList.toggle("live", live);
   const r = pad.clientWidth * 0.35;
   knob.style.transform = `translate(${x * r}px, ${-y * r}px)`;
@@ -272,7 +362,8 @@ async function send() {
     });
     const ms = performance.now() - start;
     lag = lag === null ? ms : lag * 0.9 + ms * 0.1;
-    if (reply.status === 204) say(`Connected, ${Math.round(lag)} ms`);
+    if (reply.status !== 403) health(await reply.json());
+    if (reply.status === 200) say(`Connected, ${Math.round(lag)} ms`);
     else if (reply.status === 409) say("Someone else is driving", true);
     else say("Reopen the link from the terminal", true);
   } catch { say("Disconnected, rover stopped", true); }
@@ -283,6 +374,62 @@ async function send() {
 function say(text, bad = false) { status.textContent = text; status.classList.toggle("bad", bad); }
 setInterval(send, SEND_MS);
 
+function health(h) {
+  const parts = [];
+  if (h.volts !== undefined) parts.push(`Battery ${h.volts.toFixed(1)} V`);
+  if (h.left_amps !== undefined) parts.push(`Motors ${h.left_amps.toFixed(1)} A, ${h.right_amps.toFixed(1)} A`);
+  const low = h.volts < LOW_VOLTS;
+  $("health").textContent = (low ? "Low battery. " : "") + parts.join(" · ");
+  $("health").classList.toggle("bad", low);
+}
+
+// Hide a lost picture at once, but don't move the joystick while it's in use.
+function showCamera(on) {
+  cameraOn = on;
+  document.body.classList.toggle("lost", !on);
+  if (pointer === null) document.body.classList.toggle("camera", on);
+}
+
+// Ask for one frame at a time, so a slow network means fewer frames, not old ones.
+async function camera() {
+  let wait = 0;
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 1000);
+  const start = performance.now();
+  try {
+    const reply = await fetch("/camera", {headers: {"X-Key": key}, signal: abort.signal});
+    if (!reply.ok) throw 0;
+    const url = URL.createObjectURL(await reply.blob());
+    $("view").src = url;
+    try { await $("view").decode(); } finally { URL.revokeObjectURL(url); }
+    showCamera(true);
+    wait = Math.max(0, 33 - (performance.now() - start));
+  } catch {
+    showCamera(false);
+    wait = 1000;
+  }
+  clearTimeout(timer);
+  setTimeout(camera, document.hidden ? 1000 : wait);
+}
+camera();
+
+function spinStep(i) {
+  if (i >= SPIN.length) return stopSpin();
+  spinTurn = SPIN[i][1];
+  spinTimer = setTimeout(() => spinStep(i + 1), SPIN[i][0]);
+  update();
+}
+function stopSpin() { clearTimeout(spinTimer); spinTimer = null; spinTurn = 0; update(); }
+function toggleSpin() {
+  if (spinTimer !== null) stopSpin();
+  else if (pointer === null && !held.size) spinStep(0);
+}
+$("spin").addEventListener("click", e => { toggleSpin(); e.currentTarget.blur(); });
+// Any other press cancels the spin.
+addEventListener("pointerdown", e => {
+  if (spinTimer !== null && !e.target.closest("#spin")) stopSpin();
+}, true);
+
 function move(e) {
   const b = pad.getBoundingClientRect(), r = b.width * 0.35;
   let x = (e.clientX - b.left - b.width / 2) / r, y = (b.top + b.height / 2 - e.clientY) / r;
@@ -291,7 +438,7 @@ function move(e) {
   stick = {x, y};
   update();
 }
-function release() { pointer = null; stick = {x: 0, y: 0}; update(); }
+function release() { pointer = null; stick = {x: 0, y: 0}; showCamera(cameraOn); update(); }
 
 pad.addEventListener("pointerdown", e => {
   if (pointer !== null || e.button !== 0) return;
@@ -304,6 +451,9 @@ for (const type of ["pointerup", "pointercancel", "lostpointercapture"])
 
 addEventListener("keydown", e => {
   const k = e.key.toLowerCase();
+  if (e.repeat && !"wasd".includes(k)) return;
+  if (k === "v" && !e.ctrlKey && !e.metaKey && !e.altKey) return toggleSpin();
+  if (spinTimer !== null) { e.preventDefault(); stopSpin(); }
   if ("wasd".includes(k) && k.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) { held.add(k); update(); }
 });
 addEventListener("keyup", e => {
@@ -311,7 +461,7 @@ addEventListener("keyup", e => {
   held.delete(e.key.toLowerCase()); update();
 });
 
-function letGo() { held.clear(); release(); }
+function letGo() { held.clear(); stopSpin(); release(); }
 addEventListener("blur", letGo);
 document.addEventListener("visibilitychange", () => { if (document.hidden) letGo(); });
 addEventListener("contextmenu", e => e.preventDefault());
