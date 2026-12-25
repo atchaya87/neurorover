@@ -7,9 +7,11 @@ Publishes at a steady rate. If no gesture arrives for STALE_AFTER_S seconds,
 it sends a stop command, so the rover halts when the EMG side goes quiet.
 """
 
+import signal
 import time
 
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from std_msgs.msg import String
@@ -19,7 +21,7 @@ PUBLISH_PERIOD_S = 0.05  # 20 Hz
 STALE_AFTER_S = 0.5
 
 LINEAR_SPEED = 0.3   # m/s  (placeholder, tune on the real rover)
-ANGULAR_SPEED = 1.0  # rad/s
+ANGULAR_SPEED = 2.0  # rad/s
 
 # gesture -> (linear x, angular z). Anything not listed means stop.
 GESTURE_TO_VELOCITY = {
@@ -67,11 +69,14 @@ def main():
     node = CommandMapperNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
-        # Best-effort stop before exiting.
-        node.publisher.publish(Twist())
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # finish cleaning up
+        # Best-effort stop. After Ctrl+C, ROS may already be closed; the motor
+        # driver stops by itself when commands go quiet.
+        if rclpy.ok():
+            node.publisher.publish(Twist())
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

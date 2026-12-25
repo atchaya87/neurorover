@@ -193,6 +193,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        # A second Ctrl+C must not interrupt the stop.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
         if node is not None:
             node.motors.close()
             node.destroy_node()
